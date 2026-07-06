@@ -21,12 +21,13 @@ upon the input.
   The label will be shown in the list, while the id can be a different
   string that is meaningful to your action. The label can be used together
   with [wezterm.format](../wezterm/format.md) to produce styled text.
-* `action` - and event callback registered via `wezterm.action_callback`.  The
-  callback's function signature is `(window, pane, id, label)` where `window` and
+* `action` - an event callback registered via `wezterm.action_callback`.  The
+  callback receives `(window, pane, id, label, via_tab)`, where `window` and
   `pane` are the [Window](../window/index.md) and [Pane](../pane/index.md)
   objects from the current pane and window, and `id` and `label` hold the
   corresponding fields from the selected choice. Both will be `nil` if
-  the overlay is cancelled without selecting anything.
+  the overlay is cancelled without selecting anything. `via_tab` is `true` only
+  when you accept the selection with <kbd>Tab</kbd>.
 * `fuzzy` - a boolean that defaults to `false`. If `true`, InputSelector will start
   in its fuzzy finding mode (this is equivalent to starting the InputSelector and
   pressing / in the default mode).
@@ -57,7 +58,7 @@ The default key assignments in the InputSelector are as follows:
 | Start fuzzy search (if in the default mode) | <kbd>/</kbd> |
 | Add to filtering string (if in fuzzy finding mode) | Any key not listed below |
 | Remove from selection or filtering string | <kbd>Backspace</kbd> |
-| Pick currently highlighted line | <kbd>Enter</kbd> |
+| Pick currently highlighted line | <kbd>Enter</kbd> or <kbd>Tab</kbd> |
 |                                 | <kbd>LeftClick</kbd> (with mouse) |
 | Move Down      | <kbd>DownArrow</kbd> |
 |                | <kbd>Ctrl</kbd> + <kbd>N</kbd> |
