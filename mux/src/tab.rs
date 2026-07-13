@@ -733,6 +733,17 @@ impl Tab {
         self.inner.lock().compute_split_size(pane_index, request)
     }
 
+    /// The checks `split_and_insert` makes before mutating the tree: that
+    /// the tab is not zoomed, pane_index is valid and both halves fit.
+    /// Returns the split sizes as `compute_split_size` would.
+    pub fn check_split(
+        &self,
+        pane_index: usize,
+        request: SplitRequest,
+    ) -> anyhow::Result<SplitDirectionAndSize> {
+        self.mutate(|inner| inner.check_split(pane_index, request))
+    }
+
     /// Split the pane that has pane_index in the given direction and assign
     /// the right/bottom pane of the newly created split to the provided Pane
     /// instance.  Returns the resultant index of the newly inserted pane.
@@ -1957,42 +1968,49 @@ impl TabInner {
         })
     }
 
+    fn check_split(
+        &mut self,
+        pane_index: usize,
+        request: SplitRequest,
+    ) -> anyhow::Result<SplitDirectionAndSize> {
+        if self.zoomed.is_some() {
+            anyhow::bail!("cannot split while zoomed");
+        }
+
+        let split_info = self
+            .compute_split_size(pane_index, request)
+            .ok_or_else(|| anyhow::anyhow!("invalid pane_index {}; cannot split!", pane_index))?;
+
+        let tab_size = self.size;
+        if split_info.first.rows == 0
+            || split_info.first.cols == 0
+            || split_info.second.rows == 0
+            || split_info.second.cols == 0
+            || split_info.top_of_second() + split_info.second.rows > tab_size.rows
+            || split_info.left_of_second() + split_info.second.cols > tab_size.cols
+        {
+            log::error!(
+                "No space for split!!! {:#?} height={} width={} top_of_second={} left_of_second={} tab_size={:?}",
+                split_info,
+                split_info.height(),
+                split_info.width(),
+                split_info.top_of_second(),
+                split_info.left_of_second(),
+                tab_size
+            );
+            anyhow::bail!("No space for split!");
+        }
+        Ok(split_info)
+    }
+
     fn split_and_insert(
         &mut self,
         pane_index: usize,
         request: SplitRequest,
         pane: Arc<dyn Pane>,
     ) -> anyhow::Result<usize> {
-        if self.zoomed.is_some() {
-            anyhow::bail!("cannot split while zoomed");
-        }
-
         {
-            let split_info = self
-                .compute_split_size(pane_index, request)
-                .ok_or_else(|| {
-                    anyhow::anyhow!("invalid pane_index {}; cannot split!", pane_index)
-                })?;
-
-            let tab_size = self.size;
-            if split_info.first.rows == 0
-                || split_info.first.cols == 0
-                || split_info.second.rows == 0
-                || split_info.second.cols == 0
-                || split_info.top_of_second() + split_info.second.rows > tab_size.rows
-                || split_info.left_of_second() + split_info.second.cols > tab_size.cols
-            {
-                log::error!(
-                    "No space for split!!! {:#?} height={} width={} top_of_second={} left_of_second={} tab_size={:?}",
-                    split_info,
-                    split_info.height(),
-                    split_info.width(),
-                    split_info.top_of_second(),
-                    split_info.left_of_second(),
-                    tab_size
-                );
-                anyhow::bail!("No space for split!");
-            }
+            let split_info = self.check_split(pane_index, request)?;
 
             let needs_resize = if request.top_level {
                 self.pane.as_ref().unwrap().num_leaves() > 1
@@ -2051,14 +2069,27 @@ impl TabInner {
 
             let existing_pane = Arc::clone(cursor.leaf_mut().unwrap());
 
+            let (new_size, existing_size) = if request.target_is_second {
+                (split_info.second, split_info.first)
+            } else {
+                (split_info.first, split_info.second)
+            };
+            // The tree is held by the cursor; put it back before failing.
+            // The inserted pane goes first so that its failure leaves the
+            // existing pane at the size the restored tree gives it.
+            if let Err(err) = pane
+                .resize(new_size)
+                .and_then(|()| existing_pane.resize(existing_size))
+            {
+                self.pane.replace(cursor.tree());
+                return Err(err);
+            }
+
             let (pane1, pane2) = if request.target_is_second {
                 (existing_pane, pane)
             } else {
                 (pane, existing_pane)
             };
-
-            pane1.resize(split_info.first)?;
-            pane2.resize(split_info.second.clone())?;
 
             *cursor.leaf_mut().unwrap() = pane1;
 
@@ -2210,6 +2241,7 @@ mod test {
     struct FakePane {
         id: PaneId,
         size: Mutex<TerminalSize>,
+        fail_resize: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl FakePane {
@@ -2217,7 +2249,24 @@ mod test {
             Arc::new(Self {
                 id,
                 size: Mutex::new(size),
+                fail_resize: Default::default(),
             })
+        }
+
+        /// A pane whose `resize` fails, as a pty that has gone away does,
+        /// once the returned flag is set.
+        pub(crate) fn with_resize_failure(
+            id: PaneId,
+            size: TerminalSize,
+        ) -> (Arc<dyn Pane>, Arc<std::sync::atomic::AtomicBool>) {
+            let fail_resize = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let pane = Arc::new(Self {
+                id,
+                domain: 1,
+                size: Mutex::new(size),
+                fail_resize: Arc::clone(&fail_resize),
+            });
+            (pane, fail_resize)
         }
     }
 
@@ -2283,6 +2332,9 @@ mod test {
             unimplemented!()
         }
         fn resize(&self, size: TerminalSize) -> anyhow::Result<()> {
+            if self.fail_resize.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("pane {} cannot be resized", self.id);
+            }
             *self.size.lock() = size;
             Ok(())
         }

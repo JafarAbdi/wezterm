@@ -46,6 +46,27 @@ pub enum SplitSource {
     MovePane(PaneId),
 }
 
+/// Puts a pane that a failed `SplitSource::MovePane` split took out of
+/// `src_tab` into a new tab in `window`, as `Mux::move_pane_to_new_tab`
+/// would, so that it is not left running outside every tab.
+fn restore_moved_pane(
+    mux: &Mux,
+    pane: &Arc<dyn Pane>,
+    src_tab: &Tab,
+    window: WindowId,
+) -> anyhow::Result<TabId> {
+    let size = src_tab.get_size();
+    let tab = Arc::new(Tab::new(&size));
+    tab.assign_pane(pane);
+    mux.add_tab_and_active_pane(&tab)?;
+    // A pane that cannot take the tab's size is still better off in a tab.
+    if let Err(err) = pane.resize(size) {
+        log::error!("resize restored pane {}: {:#}", pane.pane_id(), err);
+    }
+    mux.add_tab_to_window(&tab, window)?;
+    Ok(tab.tab_id())
+}
+
 #[async_trait(?Send)]
 pub trait Domain: Downcast + Send + Sync {
     /// Spawn a new command within this domain
@@ -78,6 +99,12 @@ pub trait Domain: Downcast + Send + Sync {
         pane_id: PaneId,
         split_request: SplitRequest,
     ) -> anyhow::Result<Arc<dyn Pane>> {
+        if let SplitSource::MovePane(src_pane_id) = &source {
+            if *src_pane_id == pane_id {
+                bail!("cannot split pane {} by moving that same pane", pane_id);
+            }
+        }
+
         let mux = Mux::get();
         let tab = match mux.get_tab(tab) {
             Some(t) => t,
@@ -93,11 +120,16 @@ pub trait Domain: Downcast + Send + Sync {
             None => anyhow::bail!("invalid pane id {}", pane_id),
         };
 
-        let split_size = match tab.compute_split_size(pane_index, split_request) {
-            Some(s) => s,
-            None => anyhow::bail!("invalid pane index {}", pane_index),
-        };
+        // Un-zooms the tab for a pane (not top-level) split.
+        if tab.compute_split_size(pane_index, split_request).is_none() {
+            bail!("invalid pane index {}", pane_index);
+        }
+        // Fail before a pane is spawned or taken out of its tab.
+        let split_size = tab.check_split(pane_index, split_request)?;
 
+        let register_pane = matches!(&source, SplitSource::Spawn { .. });
+        // The tab and window a moved pane came from, to restore it on failure.
+        let mut moved_from = None;
         let pane = match source {
             SplitSource::Spawn {
                 command,
@@ -107,7 +139,7 @@ pub trait Domain: Downcast + Send + Sync {
                     .await?
             }
             SplitSource::MovePane(src_pane_id) => {
-                let (_domain, _window, src_tab) = mux
+                let (_domain, src_window, src_tab) = mux
                     .resolve_pane_id(src_pane_id)
                     .ok_or_else(|| anyhow::anyhow!("pane {} not found", src_pane_id))?;
                 let src_tab = match mux.get_tab(src_tab) {
@@ -118,29 +150,58 @@ pub trait Domain: Downcast + Send + Sync {
                 let pane = src_tab.remove_pane(src_pane_id).ok_or_else(|| {
                     anyhow::anyhow!("pane {} not found in its containing tab!?", src_pane_id)
                 })?;
-
-                if src_tab.is_dead() {
-                    mux.remove_tab(src_tab.tab_id());
-                }
+                moved_from = Some((src_tab, src_window));
 
                 pane
             }
         };
 
-        // pane_index may have changed if src_pane was also in the same tab
-        let final_pane_index = match tab
+        // pane_index may have changed if src_pane was also in the same tab,
+        // and so may the geometry the split was checked against.
+        let split = match tab
             .iter_panes_ignoring_zoom()
             .iter()
             .find(|p| p.pane.pane_id() == pane_id)
         {
-            Some(p) => p.index,
-            None => anyhow::bail!("invalid pane id {}", pane_id),
+            Some(p) => tab.split_and_insert(p.index, split_request, Arc::clone(&pane)),
+            None => Err(anyhow::anyhow!("invalid pane id {}", pane_id)),
         };
-
-        tab.split_and_insert(final_pane_index, split_request, Arc::clone(&pane))?;
+        if let Some((src_tab, src_window)) = moved_from {
+            if let Err(err) = split {
+                let restored = restore_moved_pane(&mux, &pane, &src_tab, src_window);
+                if src_tab.is_dead() {
+                    mux.remove_tab(src_tab.tab_id());
+                }
+                return Err(match restored {
+                    Ok(new_tab) => err.context(format!(
+                        "pane {} was moved to new tab {} in window {}",
+                        pane.pane_id(),
+                        new_tab,
+                        src_window
+                    )),
+                    Err(restore_err) => err.context(format!(
+                        "pane {} could not be restored: {:#}",
+                        pane.pane_id(),
+                        restore_err
+                    )),
+                });
+            }
+            if src_tab.is_dead() {
+                mux.remove_tab(src_tab.tab_id());
+            }
+        }
+        split?;
+        if register_pane {
+            if let Err(err) = mux.add_pane(&pane) {
+                let removed = tab.remove_pane(pane.pane_id());
+                assert!(removed.is_some());
+                return Err(err).context("register split pane");
+            }
+        }
         Ok(pane)
     }
 
+    /// Create a pane without registering it with the global mux.
     async fn spawn_pane(
         &self,
         size: TerminalSize,
@@ -658,9 +719,6 @@ impl Domain for LocalDomain {
             }
         };
 
-        let mux = Mux::get();
-        mux.add_pane(&pane)?;
-
         Ok(pane)
     }
 
@@ -728,5 +786,219 @@ impl Domain for LocalDomain {
 
     fn state(&self) -> DomainState {
         DomainState::Attached
+    }
+}
+
+#[cfg(test)]
+mod split_move_tests {
+    use super::*;
+    use crate::tab::test::FakePane;
+    use crate::tab::SplitDirection;
+    use crate::window::Window;
+
+    const SIZE: TerminalSize = TerminalSize {
+        rows: 24,
+        cols: 80,
+        pixel_width: 800,
+        pixel_height: 600,
+        dpi: 96,
+    };
+
+    /// `split_pane` is a provided method; this domain only names it.
+    struct Splitter;
+
+    #[async_trait(?Send)]
+    impl Domain for Splitter {
+        async fn spawn_pane(
+            &self,
+            _size: TerminalSize,
+            _command: Option<CommandBuilder>,
+            _command_dir: Option<String>,
+        ) -> anyhow::Result<Arc<dyn Pane>> {
+            bail!("spawns nothing")
+        }
+        fn detachable(&self) -> bool {
+            false
+        }
+        fn domain_id(&self) -> DomainId {
+            1
+        }
+        fn domain_name(&self) -> &str {
+            "splitter"
+        }
+        async fn attach(&self, _window_id: Option<WindowId>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn detach(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn state(&self) -> DomainState {
+            DomainState::Attached
+        }
+    }
+
+    /// A registered tab of `size` holding `panes`, each split off the last.
+    fn tab_of(mux: &Mux, size: TerminalSize, panes: &[&Arc<dyn Pane>]) -> Arc<Tab> {
+        let tab = Arc::new(Tab::new(&size));
+        tab.assign_pane(panes[0]);
+        for (index, pane) in panes.iter().enumerate().skip(1) {
+            tab.split_and_insert(index - 1, SplitRequest::default(), Arc::clone(pane))
+                .unwrap();
+        }
+        for pane in panes {
+            mux.add_pane(pane).unwrap();
+        }
+        mux.add_tab_no_panes(&tab);
+        tab
+    }
+
+    /// A registered window holding `tabs`.  The tabs go in before the window
+    /// is registered: concurrent tests prune windows that have none.
+    fn window_of(mux: &Mux, tabs: &[&Arc<Tab>]) -> WindowId {
+        let mut window = Window::new(None, None);
+        for tab in tabs {
+            window.push_tab(tab);
+        }
+        let window_id = window.window_id();
+        mux.windows.write().insert(window_id, window);
+        window_id
+    }
+
+    fn split(target: &Arc<Tab>, target_pane: PaneId, src: PaneId, request: SplitRequest) -> String {
+        let result = promise::spawn::block_on(Splitter.split_pane(
+            SplitSource::MovePane(src),
+            target.tab_id(),
+            target_pane,
+            request,
+        ));
+        format!("{:#}", result.err().expect("the split must fail"))
+    }
+
+    fn tab_ids(mux: &Mux, window_id: WindowId) -> Vec<TabId> {
+        mux.get_window(window_id)
+            .unwrap()
+            .iter_tabs()
+            .map(|t| t.tab_id())
+            .collect()
+    }
+
+    fn pane_ids(tab: &Tab) -> Vec<PaneId> {
+        tab.iter_panes_ignoring_zoom()
+            .iter()
+            .map(|p| p.pane.pane_id())
+            .collect()
+    }
+
+    #[test]
+    fn moving_a_pane_into_itself_is_refused_and_leaves_it_in_place() {
+        let mux = crate::test_mux();
+        let pane = FakePane::new(alloc_pane_id(), SIZE);
+        let tab = tab_of(&mux, SIZE, &[&pane]);
+        let window_id = window_of(&mux, &[&tab]);
+
+        let err = split(
+            &tab,
+            pane.pane_id(),
+            pane.pane_id(),
+            SplitRequest::default(),
+        );
+
+        assert!(err.contains("same pane"), "{}", err);
+        assert_eq!(pane_ids(&tab), vec![pane.pane_id()]);
+        assert_eq!(tab_ids(&mux, window_id), vec![tab.tab_id()]);
+    }
+
+    #[test]
+    fn a_split_without_space_leaves_the_moved_pane_in_its_tab() {
+        let mux = crate::test_mux();
+        let narrow = TerminalSize {
+            cols: 2,
+            pixel_width: 20,
+            ..SIZE
+        };
+        let target = FakePane::new(alloc_pane_id(), narrow);
+        let moved = FakePane::new(alloc_pane_id(), SIZE);
+        let target_tab = tab_of(&mux, narrow, &[&target]);
+        let src_tab = tab_of(&mux, SIZE, &[&moved]);
+        let window_id = window_of(&mux, &[&target_tab, &src_tab]);
+
+        let err = split(
+            &target_tab,
+            target.pane_id(),
+            moved.pane_id(),
+            SplitRequest::default(),
+        );
+
+        assert!(err.contains("No space for split"), "{}", err);
+        assert_eq!(pane_ids(&src_tab), vec![moved.pane_id()]);
+        assert_eq!(pane_ids(&target_tab), vec![target.pane_id()]);
+        assert_eq!(
+            tab_ids(&mux, window_id),
+            vec![target_tab.tab_id(), src_tab.tab_id()]
+        );
+    }
+
+    /// A pane split un-zooms the tab first; a top-level split refuses.
+    #[test]
+    fn a_top_level_split_of_a_zoomed_tab_leaves_the_moved_pane_in_its_tab() {
+        let mux = crate::test_mux();
+        let target = FakePane::new(alloc_pane_id(), SIZE);
+        let other = FakePane::new(alloc_pane_id(), SIZE);
+        let moved = FakePane::new(alloc_pane_id(), SIZE);
+        let target_tab = tab_of(&mux, SIZE, &[&target, &other]);
+        target_tab.set_active_pane(&target);
+        target_tab.set_zoomed(true);
+        let src_tab = tab_of(&mux, SIZE, &[&moved]);
+        let window_id = window_of(&mux, &[&target_tab, &src_tab]);
+
+        let top_level = SplitRequest {
+            top_level: true,
+            direction: SplitDirection::Vertical,
+            ..SplitRequest::default()
+        };
+        let err = split(&target_tab, target.pane_id(), moved.pane_id(), top_level);
+
+        assert!(err.contains("cannot split while zoomed"), "{}", err);
+        assert_eq!(pane_ids(&src_tab), vec![moved.pane_id()]);
+        assert_eq!(
+            tab_ids(&mux, window_id),
+            vec![target_tab.tab_id(), src_tab.tab_id()]
+        );
+    }
+
+    /// Within one tab the split is only attempted after the moved pane has
+    /// left it; a failure then puts the pane in a new tab of that window.
+    #[test]
+    fn a_failed_split_within_one_tab_puts_the_moved_pane_in_a_new_tab() {
+        let mux = crate::test_mux();
+        let target = FakePane::new(alloc_pane_id(), SIZE);
+        let (moved, fail_resize) = FakePane::with_resize_failure(alloc_pane_id(), SIZE);
+        let tab = tab_of(&mux, SIZE, &[&target, &moved]);
+        let window_id = window_of(&mux, &[&tab]);
+        fail_resize.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let err = split(
+            &tab,
+            target.pane_id(),
+            moved.pane_id(),
+            SplitRequest::default(),
+        );
+
+        assert!(err.contains("cannot be resized"), "{}", err);
+        assert_eq!(pane_ids(&tab), vec![target.pane_id()]);
+        assert_eq!(
+            target.get_dimensions().cols,
+            SIZE.cols,
+            "target keeps the tab"
+        );
+        let tabs = tab_ids(&mux, window_id);
+        assert_eq!(tabs.len(), 2, "{:?}", tabs);
+        assert_eq!(tabs[0], tab.tab_id());
+        let (_, moved_window, moved_tab) = mux.resolve_pane_id(moved.pane_id()).unwrap();
+        assert_eq!((moved_window, moved_tab), (window_id, tabs[1]));
+        assert_eq!(
+            pane_ids(&mux.get_tab(tabs[1]).unwrap()),
+            vec![moved.pane_id()]
+        );
     }
 }
