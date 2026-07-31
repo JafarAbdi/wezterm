@@ -1,12 +1,12 @@
 use crate::auth::*;
-use crate::config::ConfigMap;
+use crate::config::{ConfigMap, ResolvedSshRoute};
 use crate::host::*;
 use crate::pty::*;
 use crate::sessioninner::*;
 use crate::sftp::{Sftp, SftpRequest};
 use filedescriptor::{socketpair, FileDescriptor};
 use portable_pty::PtySize;
-use smol::channel::{bounded, Receiver, Sender};
+use smol::channel::{bounded, unbounded, Receiver, Sender};
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub enum SessionEvent {
+    /// `None` marks the start of the next hop or a missing server banner.
     Banner(Option<String>),
     HostVerify(HostVerificationEvent),
     Authenticate(AuthenticationEvent),
@@ -87,6 +88,21 @@ impl Drop for Session {
 
 impl Session {
     pub fn connect(config: ConfigMap) -> anyhow::Result<(Self, Receiver<SessionEvent>)> {
+        if config
+            .get("proxyjump")
+            .is_some_and(|value| !value.eq_ignore_ascii_case("none"))
+        {
+            anyhow::bail!(
+                "Session::connect does not resolve ProxyJump; use Config::resolve_route and Session::connect_route"
+            );
+        }
+        Self::connect_route(ResolvedSshRoute::direct(config))
+    }
+
+    pub fn connect_route(
+        route: ResolvedSshRoute,
+    ) -> anyhow::Result<(Self, Receiver<SessionEvent>)> {
+        let config = route.target().clone();
         let (tx_event, rx_event) = bounded(8);
         let (tx_req, rx_req) = bounded(8);
         let (mut sender_write, mut sender_read) = socketpair()?;
@@ -111,6 +127,7 @@ impl Session {
 
         let mut inner = SessionInner {
             config,
+            jumps,
             tx_event,
             rx_req,
             channels: HashMap::new(),
