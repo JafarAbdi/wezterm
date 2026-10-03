@@ -512,7 +512,7 @@ impl LocalDomain {
         command: Option<CommandBuilder>,
         command_dir: Option<String>,
         pane_id: PaneId,
-    ) -> anyhow::Result<CommandBuilder> {
+    ) -> anyhow::Result<(CommandBuilder, Option<String>)> {
         let config = configuration();
 
         let wsl = self.resolve_wsl_domain();
@@ -545,7 +545,18 @@ impl LocalDomain {
             cmd.env("SSH_AUTH_SOCK", agent.path());
         }
         self.fixup_command(&mut cmd).await?;
-        Ok(cmd)
+        let resume_token = if wsl.is_none()
+            && self.resolve_exec_domain().is_none()
+            && !Path::new("/.flatpak-info").exists()
+        {
+            crate::program_resume::generate_token().map(|token| {
+                cmd.env(crate::program_resume::TOKEN_ENV, &token);
+                token
+            })
+        } else {
+            None
+        };
+        Ok((cmd, resume_token))
     }
 }
 
@@ -655,7 +666,7 @@ impl Domain for LocalDomain {
         command_dir: Option<String>,
     ) -> anyhow::Result<Arc<dyn Pane>> {
         let pane_id = alloc_pane_id();
-        let cmd = self
+        let (cmd, resume_token) = self
             .build_command(command, command_dir, pane_id)
             .await
             .context("build_command")?;
@@ -691,15 +702,21 @@ impl Domain for LocalDomain {
         }
 
         let pane: Arc<dyn Pane> = match child_result {
-            Ok(child) => Arc::new(LocalPane::new(
-                pane_id,
-                terminal,
-                child,
-                pair.master,
-                Box::new(writer),
-                self.id,
-                command_description,
-            )),
+            Ok(child) => {
+                let local = LocalPane::new(
+                    pane_id,
+                    terminal,
+                    child,
+                    pair.master,
+                    Box::new(writer),
+                    self.id,
+                    command_description,
+                );
+                if let Some(token) = resume_token {
+                    local.set_resume_token(token);
+                }
+                Arc::new(local)
+            }
             Err(err) => {
                 // Show the error to the user in the new pane
                 write!(writer, "{err:#}").ok();

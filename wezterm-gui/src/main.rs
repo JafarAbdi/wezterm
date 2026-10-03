@@ -838,6 +838,7 @@ fn terminate_with_error(err: anyhow::Error) -> ! {
 }
 
 fn main() {
+    std::env::remove_var("OSC7577_TOKEN");
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::new_heap();
 
