@@ -133,6 +133,7 @@ pub struct LocalPane {
     #[cfg(unix)]
     leader: Arc<Mutex<Option<CachedLeaderInfo>>>,
     command_description: String,
+    resume: Mutex<crate::program_resume::ProgramResumeState>,
 }
 
 #[async_trait(?Send)]
@@ -388,6 +389,13 @@ impl Pane for LocalPane {
     }
 
     fn perform_actions(&self, actions: Vec<termwiz::escape::Action>) {
+        for action in &actions {
+            if let termwiz::escape::Action::OperatingSystemCommand(osc) = action {
+                if let termwiz::escape::OperatingSystemCommand::ProgramResume(body) = &**osc {
+                    self.resume.lock().handle_report(body);
+                }
+            }
+        }
         self.terminal.lock().perform_actions(actions)
     }
 
@@ -1013,6 +1021,10 @@ impl LocalPane {
         command_description: String,
     ) -> Self {
         let (process, signaller, pid) = split_child(process);
+        #[cfg(unix)]
+        let pty_rdev = crate::program_resume::pty_rdev(pty.tty_name().as_deref());
+        #[cfg(not(unix))]
+        let pty_rdev = None;
 
         terminal.set_device_control_handler(Box::new(LocalPaneDCSHandler {
             pane_id,
@@ -1037,7 +1049,16 @@ impl LocalPane {
             #[cfg(unix)]
             leader: Arc::new(Mutex::new(None)),
             command_description,
+            resume: Mutex::new(crate::program_resume::ProgramResumeState::new(pty_rdev)),
         }
+    }
+
+    pub(crate) fn set_resume_token(&self, token: String) {
+        self.resume.lock().set_token(token);
+    }
+
+    pub(crate) fn live_resume_record(&self) -> Option<crate::program_resume::ResumeRecord> {
+        self.resume.lock().live_record()
     }
 
     #[cfg(unix)]
