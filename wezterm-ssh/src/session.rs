@@ -1,4 +1,5 @@
 use crate::auth::*;
+use crate::cancel::Cancel;
 use crate::config::{ConfigMap, ResolvedSshRoute};
 use crate::host::*;
 use crate::pty::*;
@@ -17,6 +18,11 @@ pub enum SessionEvent {
     /// `None` marks the start of the next hop or a missing server banner.
     Banner(Option<String>),
     HostVerify(HostVerificationEvent),
+    /// The host key of a hop passed verification; authentication follows.
+    HostVerified,
+    /// The host presented a key of a type other than the one trusted for
+    /// it.  Nothing was asked or written; an `Error` follows.
+    HostKeyTypeChanged,
     Authenticate(AuthenticationEvent),
     HostVerificationFailed(HostVerificationFailed),
     Error(String),
@@ -102,8 +108,26 @@ impl Session {
     pub fn connect_route(
         route: ResolvedSshRoute,
     ) -> anyhow::Result<(Self, Receiver<SessionEvent>)> {
-        let config = route.target().clone();
-        let (tx_event, rx_event) = bounded(8);
+        Self::start(route, None)
+    }
+
+    /// [`Session::connect_route`] for an attempt that `cancel` can cancel:
+    /// the session thread counts as its worker, registers every TCP socket
+    /// it dials and fails as soon as the transport is shut down.  A
+    /// ProxyCommand transport is not registered.
+    pub fn connect_cancellable(
+        route: ResolvedSshRoute,
+        cancel: &Cancel,
+    ) -> anyhow::Result<(Self, Receiver<SessionEvent>)> {
+        Self::start(route, Some(cancel.clone()))
+    }
+
+    fn start(
+        route: ResolvedSshRoute,
+        cancel: Option<Cancel>,
+    ) -> anyhow::Result<(Self, Receiver<SessionEvent>)> {
+        let (jumps, config) = route.into_parts();
+        let (tx_event, rx_event) = unbounded();
         let (tx_req, rx_req) = bounded(8);
         let (mut sender_write, mut sender_read) = socketpair()?;
         sender_write.set_non_blocking(true)?;
@@ -140,6 +164,9 @@ impl Session {
             shown_accept_env_error: false,
             last_keep_alive: now,
             keep_alive,
+            registrations: vec![],
+            _worker: cancel.as_ref().map(Cancel::worker),
+            cancel,
         };
         std::thread::spawn(move || inner.run());
         Ok((Self { tx: session_sender }, rx_event))
