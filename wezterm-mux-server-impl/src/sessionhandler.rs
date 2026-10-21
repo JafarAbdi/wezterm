@@ -15,7 +15,7 @@ use std::time::Instant;
 use termwiz::surface::SequenceNo;
 use url::Url;
 use wezterm_term::terminal::Alert;
-use wezterm_term::StableRowIndex;
+use wezterm_term::{SemanticZone, StableRowIndex};
 
 #[derive(Clone)]
 pub struct PduSender {
@@ -43,6 +43,7 @@ pub(crate) struct PerPane {
     dimensions: RenderableDimensions,
     mouse_grabbed: bool,
     alt_screen_active: bool,
+    semantic_zones: Option<Vec<SemanticZone>>,
     sent_initial_palette: bool,
     seqno: SequenceNo,
     config_generation: usize,
@@ -50,6 +51,14 @@ pub(crate) struct PerPane {
 }
 
 impl PerPane {
+    fn update_semantic_zones(&mut self, zones: Vec<SemanticZone>) -> Option<Vec<SemanticZone>> {
+        if self.semantic_zones.as_ref() == Some(&zones) {
+            return None;
+        }
+        self.semantic_zones = Some(zones.clone());
+        Some(zones)
+    }
+
     fn compute_changes(
         &mut self,
         pane: &Arc<dyn Pane>,
@@ -62,14 +71,8 @@ impl PerPane {
         }
 
         let alt_screen_active = pane.is_alt_screen_active();
-        if alt_screen_active != self.alt_screen_active {
-            changed = true;
-        }
-
         let dims = pane.get_dimensions();
-        if dims != self.dimensions {
-            changed = true;
-        }
+        let screen_changed = alt_screen_active != self.alt_screen_active || dims != self.dimensions;
 
         let cursor_position = pane.get_cursor_position();
         if cursor_position != self.cursor_position {
@@ -92,13 +95,21 @@ impl PerPane {
             0..dims.physical_top + dims.viewport_rows as StableRowIndex,
             old_seqno,
         );
-        if !all_dirty_lines.is_empty() {
-            changed = true;
-        }
-
-        if !changed && !force_with_input_serial.is_some() {
+        let refresh_zones =
+            self.semantic_zones.is_none() || screen_changed || !all_dirty_lines.is_empty();
+        if !changed && !refresh_zones && force_with_input_serial.is_none() {
             return None;
         }
+
+        let semantic_zones = if refresh_zones {
+            let zones = pane.get_semantic_zones().unwrap_or_else(|err| {
+                log::error!("get_semantic_zones for pane {}: {err:#}", pane.pane_id());
+                vec![]
+            });
+            self.update_semantic_zones(zones)
+        } else {
+            None
+        };
 
         // Figure out what we're going to send as dirty lines vs bonus lines
         let viewport_range =
@@ -147,10 +158,26 @@ impl PerPane {
             working_dir: working_dir.map(Into::into),
             input_serial: force_with_input_serial,
             seqno: self.seqno,
+            semantic_zones,
         })
     }
 }
 
+#[test]
+fn semantic_zones_are_sent_initially_and_on_change() {
+    let mut pane = PerPane::default();
+    let zone = SemanticZone {
+        start_y: 0,
+        start_x: 0,
+        end_y: 0,
+        end_x: 1,
+        semantic_type: wezterm_term::SemanticType::Prompt,
+    };
+    assert_eq!(pane.update_semantic_zones(vec![]), Some(vec![]));
+    assert_eq!(pane.update_semantic_zones(vec![zone]), Some(vec![zone]));
+    assert_eq!(pane.update_semantic_zones(vec![zone]), None);
+    assert_eq!(pane.update_semantic_zones(vec![]), Some(vec![]));
+}
 fn maybe_push_pane_changes(
     pane: &Arc<dyn Pane>,
     sender: PduSender,
