@@ -52,6 +52,8 @@ pub enum OperatingSystemCommand {
     ResetColors(Vec<u8>),
     RxvtExtension(Vec<String>),
     ConEmuProgress(Progress),
+    /// OSC 7577 Program Resume Protocol raw body bytes.
+    ProgramResume(Vec<u8>),
 
     Unspecified(Vec<Vec<u8>>),
 }
@@ -354,6 +356,13 @@ impl OperatingSystemCommand {
             ITermProprietary => {
                 self::ITermProprietary::parse(osc).map(OperatingSystemCommand::ITermProprietary)
             }
+            ProgramResume => {
+                const MAX_BODY_LEN: usize = 16 * 1024;
+                if osc.len() != 2 || osc[1].len() > MAX_BODY_LEN {
+                    bail!("invalid OSC 7577");
+                }
+                Ok(OperatingSystemCommand::ProgramResume(osc[1].to_vec()))
+            }
             RxvtProprietary => {
                 let mut vec = vec![];
                 for slice in osc.iter().skip(1) {
@@ -499,6 +508,7 @@ osc_entries!(
     RxvtProprietary = "777",
     FinalTermSemanticPrompt = "133",
     ITermProprietary = "1337",
+    ProgramResume = "7577",
     /// Here the "Sun" suffix comes from the table in
     /// <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Miscellaneous>
     /// that lays out various window related escape sequences.
@@ -585,6 +595,7 @@ impl Display for OperatingSystemCommand {
             SystemNotification(s) => write!(f, "9;{}", s)?,
             ITermProprietary(i) => i.fmt(f)?,
             FinalTermSemanticPrompt(i) => i.fmt(f)?,
+            ProgramResume(body) => write!(f, "7577;{}", String::from_utf8_lossy(body))?,
             ResetColors(colors) => {
                 write!(f, "104")?;
                 for c in colors {
@@ -2018,6 +2029,27 @@ mod test {
                     data: b"hello".to_vec(),
                 }
             )))
+        );
+
+        assert_eq!(
+            parse(
+                &["7577", "pid=1:time=2:clear=1:mac=abc"],
+                "\x1b]7577;pid=1:time=2:clear=1:mac=abc\x1b\\"
+            ),
+            OperatingSystemCommand::ProgramResume(b"pid=1:time=2:clear=1:mac=abc".to_vec())
+        );
+        assert_eq!(
+            OperatingSystemCommand::parse(&[b"7577"]),
+            OperatingSystemCommand::Unspecified(vec![b"7577".to_vec()])
+        );
+        assert_eq!(
+            OperatingSystemCommand::parse(&[b"7577", b"a", b"b"]),
+            OperatingSystemCommand::Unspecified(vec![b"7577".to_vec(), b"a".to_vec(), b"b".to_vec()])
+        );
+        let oversized = vec![b'a'; 16 * 1024 + 1];
+        assert_eq!(
+            OperatingSystemCommand::parse(&[b"7577", &oversized]),
+            OperatingSystemCommand::Unspecified(vec![b"7577".to_vec(), oversized])
         );
     }
 }
