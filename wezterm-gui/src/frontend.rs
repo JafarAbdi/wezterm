@@ -107,6 +107,7 @@ impl GuiFrontEnd {
                 MuxNotification::WindowInvalidated(_) => {}
                 MuxNotification::PaneOutput(_) => {}
                 MuxNotification::PaneAdded(_) => {}
+                MuxNotification::ClientsChanged => {}
                 MuxNotification::Alert {
                     pane_id,
                     alert:

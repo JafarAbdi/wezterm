@@ -620,4 +620,169 @@ impl ImageData {
     pub fn hash(&self) -> [u8; 32] {
         self.hash
     }
+
+    /// O(1) current content hash reflecting in-place RGBA edits and dimensions.
+    #[cfg(feature = "use_image")]
+    pub fn content_hash(&self) -> [u8; 32] {
+        use sha2::Digest;
+
+        fn hash_rgba(tag: u8, width: u32, height: u32, frame_hash: &[u8; 32]) -> [u8; 32] {
+            let mut hasher = sha2::Sha256::new();
+            hasher.update([tag]);
+            hasher.update(width.to_le_bytes());
+            hasher.update(height.to_le_bytes());
+            hasher.update(frame_hash);
+            hasher.finalize().into()
+        }
+
+        match &*self.data() {
+            ImageDataType::EncodedFile(_) => {
+                let mut hasher = sha2::Sha256::new();
+                hasher.update([0u8]);
+                hasher.update(self.hash);
+                hasher.finalize().into()
+            }
+            #[cfg(feature = "std")]
+            ImageDataType::EncodedLease(_) => {
+                let mut hasher = sha2::Sha256::new();
+                hasher.update([0u8]);
+                hasher.update(self.hash);
+                hasher.finalize().into()
+            }
+            ImageDataType::Rgba8 {
+                width,
+                height,
+                hash,
+                ..
+            } => hash_rgba(1, *width, *height, hash),
+            ImageDataType::AnimRgba8 {
+                width,
+                height,
+                hashes,
+                ..
+            } => {
+                let frame_hash = hashes.first().copied().unwrap_or(self.hash);
+                hash_rgba(2, *width, *height, &frame_hash)
+            }
+        }
+    }
+
+    /// Encode image bytes + safe HTTP MIME type for serving to web clients.
+    /// Never returns SVG; non-web formats and raw RGBA frames are PNG-encoded.
+    #[cfg(feature = "use_image")]
+    pub fn encode_for_http(&self) -> Result<(Vec<u8>, &'static str), ImageCellError> {
+        use image::{ImageEncoder, ImageFormat};
+
+        enum Snapshot {
+            Encoded(Vec<u8>),
+            #[cfg(feature = "std")]
+            Lease(BlobLease),
+            Rgba {
+                width: u32,
+                height: u32,
+                data: Vec<u8>,
+            },
+        }
+
+        fn encode_rgba_png(
+            data: &[u8],
+            width: u32,
+            height: u32,
+        ) -> Result<(Vec<u8>, &'static str), ImageCellError> {
+            let mut out = Vec::new();
+            let encoder = image::codecs::png::PngEncoder::new(&mut out);
+            encoder.write_image(data, width, height, image::ExtendedColorType::Rgba8)?;
+            Ok((out, "image/png"))
+        }
+
+        fn encode_raw_bytes(bytes: Vec<u8>) -> Result<(Vec<u8>, &'static str), ImageCellError> {
+            match image::guess_format(&bytes) {
+                Ok(ImageFormat::Png) => Ok((bytes, "image/png")),
+                Ok(ImageFormat::Jpeg) => Ok((bytes, "image/jpeg")),
+                Ok(ImageFormat::Gif) => Ok((bytes, "image/gif")),
+                Ok(ImageFormat::WebP) => Ok((bytes, "image/webp")),
+                _ => {
+                    let rgba = image::load_from_memory(&bytes)?.to_rgba8();
+                    let (width, height) = rgba.dimensions();
+                    encode_rgba_png(rgba.as_raw(), width, height)
+                }
+            }
+        }
+
+        // Snapshot under a short lock so PNG encoding and lease I/O never block
+        // concurrent terminal mutations or frame snapshots.
+        let snapshot = match &*self.data() {
+            ImageDataType::EncodedFile(bytes) => Snapshot::Encoded(bytes.clone()),
+            #[cfg(feature = "std")]
+            ImageDataType::EncodedLease(lease) => Snapshot::Lease(lease.clone()),
+            ImageDataType::Rgba8 {
+                width,
+                height,
+                data,
+                ..
+            } => Snapshot::Rgba {
+                width: *width,
+                height: *height,
+                data: data.clone(),
+            },
+            ImageDataType::AnimRgba8 {
+                width,
+                height,
+                frames,
+                ..
+            } => {
+                let frame = frames.first().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "animated image has no frames",
+                    )
+                })?;
+                Snapshot::Rgba {
+                    width: *width,
+                    height: *height,
+                    data: frame.clone(),
+                }
+            }
+        };
+
+        match snapshot {
+            Snapshot::Encoded(bytes) => encode_raw_bytes(bytes),
+            #[cfg(feature = "std")]
+            Snapshot::Lease(lease) => {
+                let bytes = lease.get_data()?;
+                encode_raw_bytes(bytes)
+            }
+            Snapshot::Rgba {
+                width,
+                height,
+                data,
+            } => encode_rgba_png(&data, width, height),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "use_image"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_hash_distinguishes_dimensions_and_variants() {
+        let pixels = vec![0x11, 0x22, 0x33, 0xff].repeat(4);
+        let img_1x4 = ImageData::with_data(ImageDataType::new_single_frame(1, 4, pixels.clone()));
+        let img_2x2 = ImageData::with_data(ImageDataType::new_single_frame(2, 2, pixels.clone()));
+        assert_ne!(img_1x4.content_hash(), img_2x2.content_hash());
+
+        let anim_2x2 = ImageData::with_data(ImageDataType::AnimRgba8 {
+            width: 2,
+            height: 2,
+            durations: vec![Duration::from_millis(100)],
+            frames: vec![pixels.clone()],
+            hashes: vec![ImageDataType::hash_bytes(&pixels)],
+        });
+        assert_ne!(img_2x2.content_hash(), anim_2x2.content_hash());
+
+        let (png_bytes, mime) = img_2x2.encode_for_http().unwrap();
+        assert_eq!(mime, "image/png");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
 }

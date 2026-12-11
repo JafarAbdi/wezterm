@@ -1439,7 +1439,8 @@ impl TermWindow {
                 | MuxNotification::ActivePaneChanged(_)
                 | MuxNotification::ActiveTabChanged(_)
                 | MuxNotification::Empty
-                | MuxNotification::WindowCreated(_) => {}
+                | MuxNotification::WindowCreated(_)
+                | MuxNotification::ClientsChanged => {}
             },
             TermWindowNotif::EmitStatusUpdate => {
                 self.emit_status_event();
@@ -1647,7 +1648,8 @@ impl TermWindow {
             | MuxNotification::ActiveTabChanged(_)
             | MuxNotification::WorkspaceRenamed { .. }
             | MuxNotification::Empty
-            | MuxNotification::WindowWorkspaceChanged(_) => return true,
+            | MuxNotification::WindowWorkspaceChanged(_)
+            | MuxNotification::ClientsChanged => return true,
             MuxNotification::Alert {
                 alert: Alert::PaletteChanged { .. },
                 ..

@@ -900,6 +900,10 @@ pub struct Config {
     #[dynamic(default = "default_session_db")]
     pub session_db: PathBuf,
 
+    /// Optional Unix socket for the mux server's HTTP and WebSocket cell-row streaming API.
+    #[dynamic(default)]
+    pub api_unix_socket: Option<PathBuf>,
+
     #[dynamic(default)]
     pub xcursor_theme: Option<String>,
 

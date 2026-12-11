@@ -57,7 +57,20 @@ fn safely_create_sock_path(
     unix_dom: &UnixDomain,
     lock_socket: bool,
 ) -> anyhow::Result<(UnixListener, Option<File>)> {
-    let sock_path = &unix_dom.socket_path();
+    safely_create_socket_at_path(
+        &unix_dom.socket_path(),
+        unix_dom.skip_permissions_check,
+        lock_socket,
+        false,
+    )
+}
+
+pub(crate) fn safely_create_socket_at_path(
+    sock_path: &Path,
+    skip_permissions_check: bool,
+    lock_socket: bool,
+    restrict_socket_mode_0600: bool,
+) -> anyhow::Result<(UnixListener, Option<File>)> {
     log::trace!("setting up {}", sock_path.display());
 
     let sock_dir = sock_path
@@ -71,7 +84,7 @@ fn safely_create_sock_path(
         use config::running_under_wsl;
         use std::os::unix::fs::PermissionsExt;
 
-        if !running_under_wsl() && !unix_dom.skip_permissions_check {
+        if !running_under_wsl() && !skip_permissions_check {
             // Let's be sure that the ownership looks sane
             let meta = sock_dir.symlink_metadata()?;
 
@@ -94,7 +107,16 @@ fn safely_create_sock_path(
     };
     let listener = bind_socket(sock_path)?;
 
-    config::set_sticky_bit(sock_path);
+    #[cfg(unix)]
+    if restrict_socket_mode_0600 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("Failed to chmod 0600 {}", sock_path.display()))?;
+    }
+
+    if !restrict_socket_mode_0600 {
+        config::set_sticky_bit(sock_path);
+    }
 
     Ok((listener, socket_lock))
 }

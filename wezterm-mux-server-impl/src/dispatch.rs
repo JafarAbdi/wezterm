@@ -206,6 +206,7 @@ where
             Ok(Item::Notif(MuxNotification::ActivePaneChanged(_))) => {}
             Ok(Item::Notif(MuxNotification::ActiveTabChanged(_))) => {}
             Ok(Item::Notif(MuxNotification::Empty)) => {}
+            Ok(Item::Notif(MuxNotification::ClientsChanged)) => {}
             Err(err) => {
                 log::error!("process_async Err {}", err);
                 return Ok(());

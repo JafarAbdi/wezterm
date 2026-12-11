@@ -5,28 +5,34 @@ use crate::pane::{
 };
 use crate::renderable::*;
 use crate::tmux::{TmuxDomain, TmuxDomainState};
+use crate::wire::{
+    compute_palette_overrides, cursor_shape_str, encode_wire_row, PaneRenderDelta,
+    ViewportSignature, WireCursor, WireRow,
+};
 use crate::{Domain, Mux, MuxNotification};
 use anyhow::Error;
 use async_trait::async_trait;
 use config::keyassignment::ScrollbackEraseMode;
 use config::{configuration, ExitBehavior, ExitBehaviorMessaging};
+use crossbeam::channel::{bounded, Receiver, Select, TryRecvError};
 use fancy_regex::Regex;
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use portable_pty::{Child, ChildKiller, ExitStatus, MasterPty, PtySize};
 use procinfo::LocalProcessInfo;
 use rangeset::RangeSet;
-use smol::channel::{bounded, Receiver, TryRecvError};
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::TryInto;
 use std::io::{Result as IoResult, Write};
 use std::ops::Range;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use termwiz::escape::csi::{Sgr, CSI};
 use termwiz::escape::{Action, DeviceControlMode};
 use termwiz::input::KeyboardEncoding;
-use termwiz::surface::{Line, SequenceNo};
+use termwiz::surface::{CursorVisibility, Line, SequenceNo};
 use url::Url;
 use wezterm_dynamic::Value;
 use wezterm_term::color::ColorPalette;
@@ -46,9 +52,8 @@ enum ProcessState {
         // Whether we've explicitly killed the child
         killed: bool,
     },
-    DeadPendingClose {
-        killed: bool,
-    },
+    AwaitingEof,
+    DeadPendingClose,
     Dead,
 }
 
@@ -121,6 +126,161 @@ pub enum LocalPaneConnectionState {
     Connected,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForegroundJob {
+    pub pid: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ApiViewerEvent {
+    Exit {
+        exit_code: Option<i32>,
+        close_on_exit: bool,
+        user_input_sent: bool,
+    },
+    Gone,
+}
+
+fn local_hostname() -> Option<&'static str> {
+    static HOSTNAME: OnceLock<Option<String>> = OnceLock::new();
+    HOSTNAME
+        .get_or_init(|| {
+            hostname::get()
+                .ok()
+                .and_then(|h| h.into_string().ok())
+                .filter(|h| !h.is_empty())
+        })
+        .as_deref()
+}
+
+/// Convert a local `file://` URL (empty host, `localhost`, or this machine's
+/// hostname) into a decoded filesystem path. Non-file schemes and remote hosts
+/// return `None` instead of falling back to raw percent-encoded `url.path()`.
+pub fn file_url_to_local_path(url: &Url) -> Option<String> {
+    if url.scheme() != "file" {
+        return None;
+    }
+    if let Ok(path) = url.to_file_path() {
+        let s = path.to_string_lossy().into_owned();
+        return (!s.is_empty()).then_some(s);
+    }
+    let host = url.host_str()?;
+    if local_hostname().is_some_and(|h| h.eq_ignore_ascii_case(host)) {
+        let mut local_url = url.clone();
+        if local_url.set_host(Some("localhost")).is_ok() {
+            if let Ok(path) = local_url.to_file_path() {
+                let s = path.to_string_lossy().into_owned();
+                return (!s.is_empty()).then_some(s);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Default)]
+struct ApiPaneState {
+    /// None = regular WezTerm pane (uses WezTerm exit_behavior config).
+    /// Some(b) = API-managed close_on_exit policy.
+    close_on_exit: Option<bool>,
+    status: Option<ExitStatus>,
+    pty_eof: bool,
+    pending_auto_close: bool,
+}
+
+impl ApiPaneState {
+    fn exit_code(&self) -> Option<i32> {
+        self.status.as_ref().map(|status| status.exit_code() as i32)
+    }
+}
+
+const API_VIEWER_EVENT_CAP: usize = 8;
+static NEXT_API_VIEWER_ID: AtomicUsize = AtomicUsize::new(1);
+
+#[derive(Default)]
+struct ApiViewerHub {
+    viewers: Mutex<HashMap<usize, smol::channel::Sender<ApiViewerEvent>>>,
+}
+
+impl ApiViewerHub {
+    fn subscribe(
+        self: &Arc<Self>,
+        pane_id: PaneId,
+        api_state: Arc<Mutex<ApiPaneState>>,
+    ) -> ApiViewerSubscription {
+        let id = NEXT_API_VIEWER_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = smol::channel::bounded(API_VIEWER_EVENT_CAP);
+        self.viewers.lock().insert(id, tx);
+        ApiViewerSubscription {
+            id,
+            rx,
+            hub: Arc::clone(self),
+            pane_id,
+            api_state,
+        }
+    }
+
+    fn has_viewers(&self) -> bool {
+        !self.viewers.lock().is_empty()
+    }
+
+    fn broadcast_event(&self, event: ApiViewerEvent) {
+        let mut viewers = self.viewers.lock();
+        viewers.retain(|_, tx| match tx.try_send(event.clone()) {
+            Ok(()) | Err(smol::channel::TrySendError::Full(_)) => true,
+            Err(smol::channel::TrySendError::Closed(_)) => false,
+        });
+    }
+}
+
+pub struct ApiViewerSubscription {
+    id: usize,
+    rx: smol::channel::Receiver<ApiViewerEvent>,
+    hub: Arc<ApiViewerHub>,
+    pane_id: PaneId,
+    api_state: Arc<Mutex<ApiPaneState>>,
+}
+
+impl ApiViewerSubscription {
+    pub async fn recv(&self) -> Option<ApiViewerEvent> {
+        self.rx.recv().await.ok()
+    }
+
+    pub fn try_recv(&self) -> Result<ApiViewerEvent, smol::channel::TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+impl Drop for ApiViewerSubscription {
+    fn drop(&mut self) {
+        let remaining = {
+            let mut viewers = self.hub.viewers.lock();
+            viewers.remove(&self.id);
+            viewers.len()
+        };
+        if remaining == 0 {
+            let should_remove = {
+                let mut state = self.api_state.lock();
+                if state.pending_auto_close {
+                    state.pending_auto_close = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_remove {
+                let pane_id = self.pane_id;
+                promise::spawn::spawn_into_main_thread(async move {
+                    if let Some(mux) = Mux::try_get() {
+                        mux.remove_pane(pane_id);
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+}
+
 pub struct LocalPane {
     pane_id: PaneId,
     terminal: Mutex<Terminal>,
@@ -134,6 +294,13 @@ pub struct LocalPane {
     leader: Arc<Mutex<Option<CachedLeaderInfo>>>,
     command_description: String,
     resume: Mutex<crate::program_resume::ProgramResumeState>,
+    root_pid: Option<u32>,
+    created_at_ms: i64,
+    user_input_sent: AtomicBool,
+    api_state: Arc<Mutex<ApiPaneState>>,
+    api_viewers: Arc<ApiViewerHub>,
+    saved_gui_size: Mutex<Option<TerminalSize>>,
+    forced_fit_viewers: AtomicUsize,
 }
 
 #[async_trait(?Send)]
@@ -143,18 +310,8 @@ impl Pane for LocalPane {
     }
 
     fn get_metadata(&self) -> Value {
-        #[allow(unused_mut)]
-        let mut map: BTreeMap<Value, Value> = BTreeMap::new();
-
-        #[cfg(unix)]
-        if let Some(tio) = self.pty.lock().get_termios() {
-            use nix::sys::termios::LocalFlags;
-            // Detect whether we might be in password input mode.
-            // If local echo is disabled and canonical input mode
-            // is enabled, then we assume that we're in some kind
-            // of password-entry mode.
-            let pw_input = !tio.local_flags.contains(LocalFlags::ECHO)
-                && tio.local_flags.contains(LocalFlags::ICANON);
+        let mut map = BTreeMap::new();
+        if let Some(pw_input) = self.is_password_input() {
             map.insert(
                 Value::String("password_input".to_string()),
                 Value::Bool(pw_input),
@@ -256,120 +413,22 @@ impl Pane for LocalPane {
                 let _ = signaller.kill();
                 *killed = true;
             }
-            ProcessState::DeadPendingClose { killed } => {
-                *killed = true;
-            }
-            _ => {}
-        }
-    }
-
-    fn is_dead(&self) -> bool {
-        let mut proc = self.process.lock();
-
-        const EXIT_BEHAVIOR: &str = "This message is shown because \
-            \x1b]8;;https://wezterm.org/\
-            config/lua/config/exit_behavior.html\
-            \x1b\\exit_behavior\x1b]8;;\x1b\\";
-
-        let mut terse = String::new();
-        let mut brief = String::new();
-        let mut trailer = String::new();
-        let cmd = &self.command_description;
-
-        match &mut *proc {
-            ProcessState::Running {
-                child_waiter,
-                killed,
-                ..
-            } => {
-                let status = match child_waiter.try_recv() {
-                    Ok(Ok(s)) => Some(s),
-                    Err(TryRecvError::Empty) => None,
-                    _ => Some(ExitStatus::with_exit_code(1)),
-                };
-
-                if let Some(status) = status {
-                    let success = match status.success() {
-                        true => true,
-                        false => configuration()
-                            .clean_exit_codes
-                            .contains(&status.exit_code()),
-                    };
-
-                    match (
-                        self.exit_behavior()
-                            .unwrap_or_else(|| configuration().exit_behavior),
-                        success,
-                        killed,
-                    ) {
-                        (ExitBehavior::Close, _, _) => *proc = ProcessState::Dead,
-                        (ExitBehavior::CloseOnCleanExit, false, _) => {
-                            brief = format!("⚠️  Process {cmd} didn't exit cleanly");
-                            terse = format!("{status}.");
-                            trailer = format!("{EXIT_BEHAVIOR}=\"CloseOnCleanExit\"");
-
-                            *proc = ProcessState::DeadPendingClose { killed: false }
-                        }
-                        (ExitBehavior::CloseOnCleanExit, ..) => *proc = ProcessState::Dead,
-                        (ExitBehavior::Hold, success, false) => {
-                            trailer = format!("{EXIT_BEHAVIOR}=\"Hold\"");
-
-                            if success {
-                                brief = format!("👍 Process {cmd} completed.");
-                                terse = "done".to_string();
-                            } else {
-                                brief = format!("⚠️  Process {cmd} didn't exit cleanly");
-                                terse = format!("{status}");
-                            }
-                            *proc = ProcessState::DeadPendingClose { killed: false }
-                        }
-                        (ExitBehavior::Hold, _, true) => *proc = ProcessState::Dead,
-                    }
-                    log::debug!("child terminated, new state is {:?}", proc);
-                }
-            }
-            ProcessState::DeadPendingClose { killed } => {
-                if *killed {
-                    *proc = ProcessState::Dead;
-                    log::debug!("child state -> {:?}", proc);
-                }
+            ProcessState::AwaitingEof | ProcessState::DeadPendingClose => {
+                *proc = ProcessState::Dead
             }
             ProcessState::Dead => {}
         }
+        drop(proc);
+        self.api_state.lock().pending_auto_close = false;
+        self.api_viewers.broadcast_event(ApiViewerEvent::Gone);
+    }
 
-        let mut notify = None;
-        if !terse.is_empty() {
-            match configuration().exit_behavior_messaging {
-                ExitBehaviorMessaging::Verbose => {
-                    if terse == "done" {
-                        notify = Some(format!("\r\n{brief}\r\n{trailer}"));
-                    } else {
-                        notify = Some(format!("\r\n{brief}\r\n{terse}\r\n{trailer}"));
-                    }
-                }
-                ExitBehaviorMessaging::Brief => {
-                    if terse == "done" {
-                        notify = Some(format!("\r\n{brief}"));
-                    } else {
-                        notify = Some(format!("\r\n{brief}\r\n{terse}"));
-                    }
-                }
-                ExitBehaviorMessaging::Terse => {
-                    notify = Some(format!("\r\n[{terse}]"));
-                }
-                ExitBehaviorMessaging::None => {}
-            }
+    fn is_dead(&self) -> bool {
+        let mut process = self.process.lock();
+        if matches!(*process, ProcessState::Running { .. }) {
+            self.poll_exit(&mut process, &mut self.api_state.lock());
         }
-
-        if let Some(notify) = notify {
-            emit_output_for_pane(self.pane_id, &notify);
-        }
-
-        match &*proc {
-            ProcessState::Running { .. } => false,
-            ProcessState::DeadPendingClose { .. } => false,
-            ProcessState::Dead => true,
-        }
+        matches!(*process, ProcessState::Dead)
     }
 
     fn set_clipboard(&self, clipboard: &Arc<dyn Clipboard>) {
@@ -396,7 +455,7 @@ impl Pane for LocalPane {
                 }
             }
         }
-        self.terminal.lock().perform_actions(actions)
+        self.terminal.lock().perform_actions(actions);
     }
 
     fn mouse_event(&self, event: MouseEvent) -> Result<(), Error> {
@@ -405,6 +464,7 @@ impl Pane for LocalPane {
     }
 
     fn key_down(&self, key: KeyCode, mods: KeyModifiers) -> Result<(), Error> {
+        self.user_input_sent.store(true, Ordering::Relaxed);
         Mux::get().record_input_for_current_identity();
         if self.tmux_domain.lock().is_some() {
             log::trace!("key: {:?}", key);
@@ -430,6 +490,9 @@ impl Pane for LocalPane {
             pixel_height: size.pixel_height.try_into()?,
         })?;
         self.terminal.lock().resize(size);
+        if self.api_viewers.has_viewers() {
+            Mux::notify_from_any_thread(MuxNotification::PaneOutput(self.pane_id));
+        }
         Ok(())
     }
 
@@ -446,6 +509,7 @@ impl Pane for LocalPane {
     }
 
     fn send_paste(&self, text: &str) -> Result<(), Error> {
+        self.user_input_sent.store(true, Ordering::Relaxed);
         Mux::get().record_input_for_current_identity();
         if self.tmux_domain.lock().is_some() {
             Ok(())
@@ -1026,11 +1090,17 @@ impl LocalPane {
         #[cfg(not(unix))]
         let pty_rdev = None;
 
+        let api_viewers = Arc::new(ApiViewerHub::default());
         terminal.set_device_control_handler(Box::new(LocalPaneDCSHandler {
             pane_id,
             tmux_domain: None,
         }));
         terminal.set_notification_handler(Box::new(LocalPaneNotifHandler { pane_id }));
+
+        let created_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
 
         Self {
             pane_id,
@@ -1050,7 +1120,488 @@ impl LocalPane {
             leader: Arc::new(Mutex::new(None)),
             command_description,
             resume: Mutex::new(crate::program_resume::ProgramResumeState::new(pty_rdev)),
+            root_pid: pid,
+            created_at_ms,
+            user_input_sent: AtomicBool::new(false),
+            api_state: Arc::new(Mutex::new(ApiPaneState::default())),
+            api_viewers,
+            saved_gui_size: Mutex::new(None),
+            forced_fit_viewers: AtomicUsize::new(0),
         }
+    }
+
+    pub fn root_pid(&self) -> Option<u32> {
+        self.root_pid
+    }
+
+    pub fn created_at_ms(&self) -> i64 {
+        self.created_at_ms
+    }
+
+    pub fn user_input_sent(&self) -> bool {
+        self.user_input_sent.load(Ordering::Relaxed)
+    }
+
+    pub fn mark_user_input_sent(&self) {
+        self.user_input_sent.store(true, Ordering::Relaxed);
+    }
+
+    pub fn write_user_input(&self, data: &[u8]) -> anyhow::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.mark_user_input_sent();
+        if let Some(mux) = Mux::try_get() {
+            mux.record_input_for_current_identity();
+        }
+        let mut writer = self.writer.lock();
+        writer.write_all(data)?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    pub fn set_close_on_exit(&self, close_on_exit: bool) {
+        self.api_state.lock().close_on_exit = Some(close_on_exit);
+    }
+
+    fn effective_close_on_exit_locked(&self, state: &ApiPaneState) -> bool {
+        state.close_on_exit.unwrap_or_else(|| {
+            !matches!(
+                self.exit_behavior()
+                    .unwrap_or_else(|| configuration().exit_behavior),
+                ExitBehavior::Hold
+            )
+        })
+    }
+
+    pub fn close_on_exit(&self) -> bool {
+        let state = self.api_state.lock();
+        self.effective_close_on_exit_locked(&state)
+    }
+
+    pub fn is_exited(&self) -> bool {
+        self.api_state.lock().status.is_some()
+    }
+
+    pub fn exit_code(&self) -> Option<i32> {
+        self.api_state.lock().exit_code()
+    }
+
+    pub fn notify_gone(&self) {
+        self.api_state.lock().pending_auto_close = false;
+        self.api_viewers.broadcast_event(ApiViewerEvent::Gone);
+    }
+
+    pub fn stash_gui_size_once(&self, size: TerminalSize) {
+        let mut guard = self.saved_gui_size.lock();
+        if guard.is_none() {
+            *guard = Some(size);
+        }
+    }
+
+    pub fn take_saved_gui_size(&self) -> Option<TerminalSize> {
+        self.saved_gui_size.lock().take()
+    }
+
+    pub fn clear_saved_gui_size(&self) {
+        *self.saved_gui_size.lock() = None;
+    }
+
+    pub fn add_forced_fit_viewer(&self) {
+        self.forced_fit_viewers.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Decrements the forced-fit viewer count (saturating at 0) and returns the
+    /// remaining number of active forced-fit viewers.
+    pub fn remove_forced_fit_viewer(&self) -> usize {
+        let prev = self
+            .forced_fit_viewers
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            })
+            .unwrap_or(0);
+        prev.saturating_sub(1)
+    }
+
+    /// Returns `Some(ForegroundJob)` ONLY when a foreground process group
+    /// different from `root_pid` owns the controlling PTY.
+    pub fn foreground_job(&self) -> Option<ForegroundJob> {
+        if self.is_exited() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            let root_pid = self.root_pid?;
+            let fd = self.pty.lock().as_raw_fd()?;
+            let fg_pgrp = unsafe { libc::tcgetpgrp(fd) };
+            if fg_pgrp <= 0 {
+                return None;
+            }
+            let fg_pid = fg_pgrp as u32;
+            if fg_pid == root_pid {
+                return None;
+            }
+            let name = process_name_for_pid(fg_pid).unwrap_or_else(|| fg_pid.to_string());
+            Some(ForegroundJob { pid: fg_pid, name })
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    fn is_password_input(&self) -> Option<bool> {
+        #[cfg(unix)]
+        {
+            use nix::sys::termios::LocalFlags;
+            let flags = self.pty.lock().get_termios()?.local_flags;
+            Some(!flags.contains(LocalFlags::ECHO) && flags.contains(LocalFlags::ICANON))
+        }
+        #[cfg(not(unix))]
+        None
+    }
+
+    pub fn subscribe_api_viewer(&self) -> ApiViewerSubscription {
+        self.api_viewers
+            .subscribe(self.pane_id, Arc::clone(&self.api_state))
+    }
+
+    /// Single-lock viewport delta render that also upgrades `full = true` inside
+    /// the same terminal lock whenever `cols`, `rows`, `alt_screen`, or
+    /// `reverse_video` differ from `prev_sig`.
+    pub fn render_delta_checked(
+        &self,
+        since_seqno: Option<SequenceNo>,
+        prev_sig: Option<ViewportSignature>,
+        force_full: bool,
+    ) -> PaneRenderDelta {
+        let (
+            seqno,
+            full,
+            cols,
+            rows,
+            scrollback_rows,
+            physical_top,
+            scrollback_top,
+            reverse_video,
+            alt_screen,
+            mouse_mode,
+            raw_title,
+            osc7_cwd,
+            mut cursor,
+            changed_lines,
+            palette_overrides,
+        ) = {
+            let term = self.terminal.lock();
+            let seqno = term.current_seqno();
+            let screen = term.screen();
+            let cols = screen.physical_cols;
+            let rows = screen.physical_rows;
+            let scrollback_rows = screen.scrollback_rows();
+            let physical_top = screen.visible_row_to_stable_row(0);
+            let scrollback_top = screen.phys_to_stable_row_index(0);
+            let reverse_video = term.get_reverse_video();
+            let alt_screen = term.is_alt_screen_active();
+            let mouse_mode = if term.any_event_mouse_enabled() {
+                "any"
+            } else if term.button_event_mouse_enabled() {
+                "drag"
+            } else if term.mouse_tracking_enabled() {
+                "click"
+            } else {
+                "none"
+            };
+            let raw_title = term.get_title().to_string();
+            let osc7_cwd = term.get_current_dir().cloned();
+            let pos = term.cursor_pos();
+            let cursor = if pos.y >= 0 && (pos.y as usize) < rows {
+                Some(WireCursor {
+                    x: pos.x,
+                    y: pos.y as usize,
+                    shape: cursor_shape_str(pos.shape),
+                    visible: pos.visibility == CursorVisibility::Visible,
+                })
+            } else {
+                None
+            };
+            let palette_overrides = compute_palette_overrides(&term);
+
+            let sig_changed = prev_sig.map_or(false, |prev| {
+                prev.cols != cols
+                    || prev.rows != rows
+                    || prev.alt_screen != alt_screen
+                    || prev.reverse_video != reverse_video
+            });
+            let full = force_full || since_seqno.is_none() || sig_changed;
+
+            let phys_top = screen.phys_row(0);
+            let phys_end = phys_top.saturating_add(rows).min(scrollback_rows);
+            let mut changed_lines = Vec::new();
+            if phys_top < phys_end {
+                screen.with_phys_lines(phys_top..phys_end, |lines| {
+                    for (idx, line) in lines.iter().enumerate() {
+                        let include = full
+                            || since_seqno
+                                .map(|since| line.changed_since(since))
+                                .unwrap_or(true);
+                        if include {
+                            let stable_row = screen.phys_to_stable_row_index(phys_top + idx);
+                            changed_lines.push(encode_wire_row(stable_row, line));
+                        }
+                    }
+                });
+            }
+
+            (
+                seqno,
+                full,
+                cols,
+                rows,
+                scrollback_rows,
+                physical_top,
+                scrollback_top,
+                reverse_video,
+                alt_screen,
+                mouse_mode,
+                raw_title,
+                osc7_cwd,
+                cursor,
+                changed_lines,
+                palette_overrides,
+            )
+        };
+
+        if self.tmux_domain.lock().is_some() {
+            if let Some(ref mut c) = cursor {
+                c.visible = false;
+            }
+        }
+
+        let title = if raw_title == "wezterm" {
+            self.get_foreground_process_name(CachePolicy::AllowStale)
+                .and_then(|p| {
+                    std::path::Path::new(&p)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                })
+                .unwrap_or(raw_title)
+        } else {
+            raw_title
+        };
+
+        let cwd = osc7_cwd
+            .or_else(|| self.divine_current_working_dir(CachePolicy::AllowStale))
+            .and_then(|url| file_url_to_local_path(&url));
+
+        let password_input = self.is_password_input().unwrap_or(false);
+        let (exited, exit_code, close_on_exit) = {
+            let state = self.api_state.lock();
+            (
+                state.status.is_some(),
+                state.exit_code(),
+                self.effective_close_on_exit_locked(&state),
+            )
+        };
+        let user_input_sent = self.user_input_sent();
+
+        PaneRenderDelta {
+            seqno,
+            full,
+            cols,
+            rows,
+            scrollback_rows,
+            physical_top,
+            scrollback_top,
+            reverse_video,
+            alt_screen,
+            mouse_mode,
+            password_input,
+            title,
+            cwd,
+            exited,
+            exit_code,
+            close_on_exit,
+            user_input_sent,
+            cursor,
+            changed_lines,
+            palette_overrides,
+        }
+    }
+
+    /// Fetch up to `count` rows starting at `start`, clamped to valid scrollback bounds.
+    pub fn get_lines_range(&self, start: StableRowIndex, count: usize) -> Vec<WireRow> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let term = self.terminal.lock();
+        let screen = term.screen();
+        let total = screen.scrollback_rows();
+        if total == 0 {
+            return Vec::new();
+        }
+        let scrollback_top = screen.phys_to_stable_row_index(0);
+        let scrollback_end = screen.phys_to_stable_row_index(total);
+        let clamped_start = start.max(scrollback_top).min(scrollback_end);
+        let clamped_end = start
+            .saturating_add(count as StableRowIndex)
+            .max(clamped_start)
+            .min(scrollback_end);
+        if clamped_start >= clamped_end {
+            return Vec::new();
+        }
+
+        let phys_start = match screen.stable_row_to_phys(clamped_start) {
+            Some(p) => p,
+            None => return Vec::new(),
+        };
+        let phys_len = (clamped_end - clamped_start) as usize;
+        let phys_end = phys_start.saturating_add(phys_len).min(total);
+        let mut out = Vec::with_capacity(phys_end.saturating_sub(phys_start));
+        screen.with_phys_lines(phys_start..phys_end, |lines| {
+            for (idx, line) in lines.iter().enumerate() {
+                let stable_row = screen.phys_to_stable_row_index(phys_start + idx);
+                out.push(encode_wire_row(stable_row, line));
+            }
+        });
+        out
+    }
+
+    /// Wait for child readiness without consuming the status or blocking kill().
+    /// If the child outlives its PTY, split_child schedules another poll on exit.
+    pub(crate) fn finalize_exit_on_eof(&self) -> bool {
+        let waiter = match &*self.process.lock() {
+            ProcessState::Running { child_waiter, .. } => Some(child_waiter.clone()),
+            _ => None,
+        };
+        if let Some(waiter) = waiter {
+            let mut select = Select::new();
+            select.recv(&waiter);
+            let _ = select.ready_timeout(Duration::from_secs(2));
+        }
+        let mut process = self.process.lock();
+        let mut api = self.api_state.lock();
+        api.pty_eof = true;
+        self.poll_exit(&mut process, &mut api);
+        !matches!(*process, ProcessState::Dead) || api.close_on_exit.is_some()
+    }
+
+    fn poll_exit(&self, process: &mut ProcessState, api: &mut ApiPaneState) {
+        let killed = match process {
+            ProcessState::Running {
+                child_waiter,
+                killed,
+                ..
+            } => {
+                api.status = Some(match child_waiter.try_recv() {
+                    Ok(Ok(status)) => status,
+                    Err(TryRecvError::Empty) => return,
+                    _ => ExitStatus::with_exit_code(1),
+                });
+                *killed
+            }
+            ProcessState::AwaitingEof => false,
+            ProcessState::DeadPendingClose | ProcessState::Dead => return,
+        };
+        let viewers = self.api_viewers.has_viewers();
+        if !killed && !api.pty_eof && (api.close_on_exit.is_some() || viewers) {
+            *process = ProcessState::AwaitingEof;
+            return;
+        }
+        let status = api.status.as_ref().unwrap();
+        let user_input_sent = self.user_input_sent();
+        if api.pty_eof && viewers {
+            self.api_viewers.broadcast_event(ApiViewerEvent::Exit {
+                exit_code: api.exit_code(),
+                close_on_exit: self.effective_close_on_exit_locked(api),
+                user_input_sent,
+            });
+        }
+        if killed {
+            *process = ProcessState::Dead;
+            return;
+        }
+        let timeout = if let Some(close) = api.close_on_exit {
+            if !close || (status.exit_code() != 0 && !user_input_sent) {
+                *process = ProcessState::DeadPendingClose;
+                return;
+            }
+            Duration::from_secs(5)
+        } else {
+            let behavior = self
+                .exit_behavior()
+                .unwrap_or_else(|| configuration().exit_behavior);
+            *process = self.apply_exit_behavior(behavior, status);
+            if behavior != ExitBehavior::Close || !viewers {
+                return;
+            }
+            Duration::from_secs(2)
+        };
+
+        // Give viewers until the last disconnect or the safety timeout to read Exit.
+        *process = if viewers {
+            ProcessState::DeadPendingClose
+        } else {
+            ProcessState::Dead
+        };
+        api.pending_auto_close = viewers;
+        let pane_id = self.pane_id;
+        let api_state = Arc::clone(&self.api_state);
+        promise::spawn::spawn_into_main_thread(async move {
+            if viewers {
+                smol::Timer::after(timeout).await;
+                if !std::mem::take(&mut api_state.lock().pending_auto_close) {
+                    return;
+                }
+            }
+            if let Some(mux) = Mux::try_get() {
+                mux.remove_pane(pane_id);
+            }
+        })
+        .detach();
+    }
+
+    fn apply_exit_behavior(&self, behavior: ExitBehavior, status: &ExitStatus) -> ProcessState {
+        let config = configuration();
+        let success = status.success() || config.clean_exit_codes.contains(&status.exit_code());
+        if behavior == ExitBehavior::Close
+            || (behavior == ExitBehavior::CloseOnCleanExit && success)
+        {
+            return ProcessState::Dead;
+        }
+        const EXIT_BEHAVIOR: &str = "This message is shown because \
+            \x1b]8;;https://wezterm.org/\
+            config/lua/config/exit_behavior.html\
+            \x1b\\exit_behavior\x1b]8;;\x1b\\";
+        let cmd = &self.command_description;
+        let (brief, terse) = if success {
+            (format!("👍 Process {cmd} completed."), "done".to_string())
+        } else {
+            let period = if behavior == ExitBehavior::CloseOnCleanExit {
+                "."
+            } else {
+                ""
+            };
+            (
+                format!("⚠️  Process {cmd} didn't exit cleanly"),
+                format!("{status}{period}"),
+            )
+        };
+        let message = match config.exit_behavior_messaging {
+            ExitBehaviorMessaging::Verbose | ExitBehaviorMessaging::Brief => {
+                let mut message = format!("\r\n{brief}");
+                if !success {
+                    message.push_str(&format!("\r\n{terse}"));
+                }
+                if config.exit_behavior_messaging == ExitBehaviorMessaging::Verbose {
+                    message.push_str(&format!("\r\n{EXIT_BEHAVIOR}=\"{behavior:?}\""));
+                }
+                message
+            }
+            ExitBehaviorMessaging::Terse => format!("\r\n[{terse}]"),
+            ExitBehaviorMessaging::None => return ProcessState::DeadPendingClose,
+        };
+        emit_output_for_pane(self.pane_id, &message);
+        ProcessState::DeadPendingClose
     }
 
     pub(crate) fn set_resume_token(&self, token: String) {
@@ -1173,12 +1724,141 @@ impl LocalPane {
     }
 }
 
+#[cfg(unix)]
+fn process_name_for_pid(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+        let trimmed = comm.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(path) = LocalProcessInfo::executable_path(pid) {
+        if let Some(name) = path.file_name() {
+            let s = name.to_string_lossy();
+            if !s.is_empty() {
+                return Some(s.into_owned());
+            }
+        }
+    }
+    LocalProcessInfo::with_root_pid(pid).map(|info| info.name)
+}
+
 impl Drop for LocalPane {
     fn drop(&mut self) {
+        self.api_viewers.broadcast_event(ApiViewerEvent::Gone);
         // Avoid lingering zombies if we can, but don't block forever.
         // <https://github.com/wezterm/wezterm/issues/558>
         if let ProcessState::Running { signaller, .. } = &mut *self.process.lock() {
             let _ = signaller.kill();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn pane_exit_before_and_after_pty_eof() {
+        // Isolate the process-wide configuration and main-thread scheduler.
+        const CHILD: &str = "WEZTERM_EXIT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mux = Arc::new(Mux::new(None));
+        Mux::set_mux(&mux);
+        let domain = crate::domain::LocalDomain::new("local").unwrap();
+        let spawn = |command: &str| {
+            let mut cmd = portable_pty::CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", command]);
+            smol::block_on(domain.spawn_pane(TerminalSize::default(), Some(cmd), None)).unwrap()
+        };
+        let (tx, rx) = crossbeam::channel::unbounded();
+        promise::spawn::set_schedulers(
+            Box::new(move |task| tx.send(task).unwrap()),
+            Box::new(drop),
+        );
+        use ExitBehavior::{CloseOnCleanExit, Hold};
+        for (behavior, code, poll_first, banner) in [
+            (CloseOnCleanExit, 0, false, None),
+            (CloseOnCleanExit, 0, true, None),
+            (CloseOnCleanExit, 1, true, Some("didn't exit cleanly")),
+            (Hold, 0, true, Some("completed.")),
+        ] {
+            config::use_this_configuration(config::Config {
+                exit_behavior: behavior,
+                ..Default::default()
+            });
+            let child = spawn(&format!("exit {code}"));
+            // Register for banner delivery without starting a competing PTY reader.
+            mux.panes.write().insert(child.pane_id(), child.clone());
+            let pane = child.downcast_ref::<LocalPane>().unwrap();
+            let viewer = poll_first.then(|| pane.subscribe_api_viewer());
+            let _prune = rx.recv().unwrap();
+            if poll_first {
+                assert!(!pane.is_dead());
+            }
+            pane.finalize_exit_on_eof();
+            assert_eq!(pane.is_dead(), banner.is_none());
+            assert_eq!(pane.exit_code(), Some(code));
+            if let Some(viewer) = viewer {
+                assert!(matches!(
+                    viewer.try_recv(),
+                    Ok(ApiViewerEvent::Exit { exit_code, .. }) if exit_code == Some(code)
+                ));
+            }
+            if let Some(banner) = banner {
+                rx.try_recv().unwrap().run();
+                let (_, lines) =
+                    pane.get_lines(0..pane.get_dimensions().viewport_rows as StableRowIndex);
+                assert!(lines.iter().any(|line| line.as_str().contains(banner)));
+            }
+        }
+
+        let child = spawn("read input");
+        let pane = child.downcast_ref::<LocalPane>().unwrap();
+        pane.set_close_on_exit(true);
+        assert!(pane.finalize_exit_on_eof());
+        assert!(!pane.is_exited());
+        pane.kill();
+        let _prune = rx.recv().unwrap();
+        assert!(pane.is_dead());
+    }
+
+    #[test]
+    fn file_url_to_local_path_decodes_local_and_rejects_remote() {
+        let local = Url::parse("file:///var/tmp/my%20dir").unwrap();
+        assert_eq!(
+            file_url_to_local_path(&local).as_deref(),
+            Some("/var/tmp/my dir")
+        );
+
+        let localhost = Url::parse("file://localhost/var/tmp/a%20b").unwrap();
+        assert_eq!(
+            file_url_to_local_path(&localhost).as_deref(),
+            Some("/var/tmp/a b")
+        );
+
+        if let Some(host) = local_hostname() {
+            let own = Url::parse(&format!("file://{host}/var/tmp/own%20host")).unwrap();
+            assert_eq!(
+                file_url_to_local_path(&own).as_deref(),
+                Some("/var/tmp/own host")
+            );
+        }
+
+        let remote = Url::parse("file://remote-box.invalid/var/tmp/my%20dir").unwrap();
+        assert_eq!(file_url_to_local_path(&remote), None);
+
+        let http = Url::parse("https://example.com/var/tmp").unwrap();
+        assert_eq!(file_url_to_local_path(&http), None);
     }
 }
