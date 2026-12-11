@@ -155,6 +155,24 @@ impl PerPane {
     }
 }
 
+fn maybe_reclaim_saved_gui_size(mux: &Mux, pane: &Arc<dyn Pane>) {
+    if let Some(local) = pane.downcast_ref::<mux::localpane::LocalPane>() {
+        if let Some(orig) = local.take_saved_gui_size() {
+            if let Err(err) = pane.resize(orig) {
+                log::warn!(
+                    "failed to restore saved GUI size on pane {}: {:#}",
+                    pane.pane_id(),
+                    err
+                );
+            } else if let Some((_, _, tab_id)) = mux.resolve_pane_id(pane.pane_id()) {
+                if let Some(tab) = mux.get_tab(tab_id) {
+                    tab.rebuild_splits_sizes_from_contained_panes();
+                }
+            }
+        }
+    }
+}
+
 fn maybe_push_pane_changes(
     pane: &Arc<dyn Pane>,
     sender: PduSender,
@@ -512,6 +530,7 @@ impl SessionHandler {
                             let pane = mux
                                 .get_pane(pane_id)
                                 .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
+                            maybe_reclaim_saved_gui_size(&mux, &pane);
                             pane.send_paste(&data)?;
                             maybe_push_pane_changes(&pane, sender, per_pane)?;
                             Ok(Pdu::UnitResponse(UnitResponse {}))
@@ -655,6 +674,9 @@ impl SessionHandler {
                             let pane = mux
                                 .get_pane(pane_id)
                                 .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
+                            if let Some(local) = pane.downcast_ref::<mux::localpane::LocalPane>() {
+                                local.clear_saved_gui_size();
+                            }
                             pane.resize(size)?;
                             let tab = mux
                                 .get_tab(containing_tab_id)
@@ -682,6 +704,7 @@ impl SessionHandler {
                             let pane = mux
                                 .get_pane(pane_id)
                                 .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
+                            maybe_reclaim_saved_gui_size(&mux, &pane);
                             pane.key_down(event.key, event.modifiers)?;
 
                             // For a key press, we want to always send back the

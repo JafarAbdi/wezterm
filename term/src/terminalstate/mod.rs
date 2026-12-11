@@ -681,6 +681,17 @@ impl TerminalState {
             .unwrap_or_else(|| self.config.color_palette())
     }
 
+    /// Returns the dynamically overridden palette only when OSC 4/10/11/12
+    /// sequences have forked the palette from the configured default.
+    pub fn palette_override(&self) -> Option<&ColorPalette> {
+        self.palette.as_ref()
+    }
+
+    /// Returns the base configured palette from `TerminalConfiguration`.
+    pub fn configured_palette(&self) -> ColorPalette {
+        self.config.color_palette()
+    }
+
     /// Called in response to dynamic color scheme escape sequences.
     /// Will make a copy of the palette from the config file if this
     /// is the first of these escapes we've seen.

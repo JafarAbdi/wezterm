@@ -103,6 +103,7 @@ pub enum MuxNotification {
         old_workspace: String,
         new_workspace: String,
     },
+    ClientsChanged,
 }
 
 static LAST_SUBSCRIBER_ID: AtomicUsize = AtomicUsize::new(0);
@@ -320,7 +321,8 @@ fn read_from_pane_pty(
     };
 
     // Spawn parser thread for this pane
-    std::thread::spawn({
+    let pane_for_exit = pane.clone();
+    let parser_handle = std::thread::spawn({
         let dead = Arc::clone(&dead);
         move || parse_buffered_data(pane, &dead, rx)
     });
@@ -356,23 +358,38 @@ fn read_from_pane_pty(
         }
     }
 
-    match exit_behavior.unwrap_or_else(|| configuration().exit_behavior) {
-        ExitBehavior::Hold | ExitBehavior::CloseOnCleanExit => {
-            // We don't know if we can unilaterally close
-            // this pane right now, so don't!
-            promise::spawn::spawn_into_main_thread(async move {
-                let mux = Mux::get();
-                log::trace!("checking for dead windows after EOF on pane {}", pane_id);
-                mux.prune_dead_windows();
-            })
-            .detach();
-        }
-        ExitBehavior::Close => {
-            promise::spawn::spawn_into_main_thread(async move {
-                let mux = Mux::get();
-                mux.remove_pane(pane_id);
-            })
-            .detach();
+    // Close parser pipe and wait for all buffered output bytes to be delivered
+    // to the terminal before broadcasting exit to API viewers.
+    drop(tx);
+    let _ = parser_handle.join();
+
+    let exit_handled = pane_for_exit
+        .upgrade()
+        .and_then(|p| {
+            p.downcast_ref::<localpane::LocalPane>()
+                .map(|lp| lp.finalize_exit_on_eof())
+        })
+        .unwrap_or(false);
+
+    if !exit_handled {
+        match exit_behavior.unwrap_or_else(|| configuration().exit_behavior) {
+            ExitBehavior::Hold | ExitBehavior::CloseOnCleanExit => {
+                // We don't know if we can unilaterally close
+                // this pane right now, so don't!
+                promise::spawn::spawn_into_main_thread(async move {
+                    let mux = Mux::get();
+                    log::trace!("checking for dead windows after EOF on pane {}", pane_id);
+                    mux.prune_dead_windows();
+                })
+                .detach();
+            }
+            ExitBehavior::Close => {
+                promise::spawn::spawn_into_main_thread(async move {
+                    let mux = Mux::get();
+                    mux.remove_pane(pane_id);
+                })
+                .detach();
+            }
         }
     }
 
@@ -584,6 +601,7 @@ impl Mux {
         self.clients
             .write()
             .insert((*client_id).clone(), ClientInfo::new(client_id));
+        Mux::notify_from_any_thread(MuxNotification::ClientsChanged);
     }
 
     pub fn iter_clients(&self) -> Vec<ClientInfo> {
@@ -703,6 +721,7 @@ impl Mux {
 
     pub fn unregister_client(&self, client_id: &ClientId) {
         self.clients.write().remove(client_id);
+        Mux::notify_from_any_thread(MuxNotification::ClientsChanged);
     }
 
     pub fn subscribe<F>(&self, subscriber: F)

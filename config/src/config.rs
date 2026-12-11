@@ -900,6 +900,11 @@ pub struct Config {
     #[dynamic(default = "default_session_db")]
     pub session_db: PathBuf,
 
+    /// Unix domain socket path for the HTTP + WebSocket raw-PTY API served by
+    /// `wezterm-mux-server`. Defaults to `~/.local/share/wezterm/api.sock`.
+    #[dynamic(default = "default_api_unix_socket")]
+    pub api_unix_socket: Option<PathBuf>,
+
     #[dynamic(default)]
     pub xcursor_theme: Option<String>,
 
@@ -1866,6 +1871,10 @@ pub(crate) fn compute_data_dir() -> anyhow::Result<PathBuf> {
 
 fn default_session_db() -> PathBuf {
     crate::DATA_DIR.join("sessions.db")
+}
+
+fn default_api_unix_socket() -> Option<PathBuf> {
+    Some(crate::DATA_DIR.join("api.sock"))
 }
 
 #[cfg(not(target_os = "android"))]

@@ -5,6 +5,7 @@ use mux::domain::{Domain, LocalDomain};
 use mux::Mux;
 use portable_pty::cmdbuilder::CommandBuilder;
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -51,6 +52,10 @@ struct Opt {
     /// spawned program
     #[arg(long = "cwd", value_parser, value_hint=ValueHint::DirPath)]
     cwd: Option<OsString>,
+
+    /// Specify the Unix domain socket path for the HTTP + WebSocket raw-PTY API
+    #[arg(long = "api-socket", value_parser, value_hint=ValueHint::FilePath)]
+    api_socket: Option<PathBuf>,
 
     #[cfg(unix)]
     #[arg(long, hide = true)]
@@ -150,6 +155,10 @@ fn run() -> anyhow::Result<()> {
             cmd.arg("--cwd");
             cmd.arg(cwd);
         }
+        if let Some(api_socket) = &opts.api_socket {
+            cmd.arg("--api-socket");
+            cmd.arg(api_socket);
+        }
         if !opts.prog.is_empty() {
             cmd.arg("--");
             for a in &opts.prog {
@@ -238,11 +247,28 @@ fn run() -> anyhow::Result<()> {
         log::error!("problem spawning listeners: {:?}", e);
         e
     })?;
+    let api_socket_path = opts
+        .api_socket
+        .clone()
+        .or_else(|| config.api_unix_socket.clone());
+    let api_listener = match api_socket_path {
+        Some(path) => Some(
+            wezterm_mux_server_impl::api::ApiListener::bind(&path).map_err(|e| {
+                log::error!(
+                    "problem binding API listener on {}: {:?}",
+                    path.display(),
+                    e
+                );
+                e
+            })?,
+        ),
+        None => None,
+    };
 
     let activity = Activity::new();
 
     promise::spawn::spawn(async move {
-        if let Err(err) = async_run(cmd, listeners).await {
+        if let Err(err) = async_run(cmd, listeners, api_listener).await {
             terminate_with_error(err);
         }
         drop(activity);
@@ -265,6 +291,7 @@ async fn trigger_mux_startup(lua: Option<Rc<mlua::Lua>>) -> anyhow::Result<()> {
 async fn async_run(
     cmd: Option<CommandBuilder>,
     listeners: Vec<wezterm_mux_server_impl::local::LocalListener>,
+    api_listener: Option<wezterm_mux_server_impl::api::ApiListener>,
 ) -> anyhow::Result<()> {
     let mux = Mux::get();
     let config = config::configuration();
@@ -321,6 +348,9 @@ async fn async_run(
 
     for mut listener in listeners {
         thread::spawn(move || listener.run());
+    }
+    if let Some(mut api_listener) = api_listener {
+        thread::spawn(move || api_listener.run());
     }
     for tls_server in &config.tls_servers {
         ossl::spawn_tls_listener(tls_server)?;
