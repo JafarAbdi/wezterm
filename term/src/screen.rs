@@ -933,8 +933,9 @@ impl Screen {
         F: FnMut(&[&Line]),
     {
         let (first, second) = self.lines.as_slices();
-        let first_range = 0..first.len();
-        let second_range = first.len()..first.len() + second.len();
+        let first_len = first.len();
+        let first_range = 0..first_len;
+        let second_range = first_len..first_len + second.len();
         let first_range = phys_intersection(&first_range, &phys_range);
         let second_range = phys_intersection(&second_range, &phys_range);
 
@@ -942,7 +943,9 @@ impl Screen {
         for line in &first[first_range] {
             lines.push(line);
         }
-        for line in &second[second_range] {
+        for line in &second[second_range.start.saturating_sub(first_len)
+            ..second_range.end.saturating_sub(first_len)]
+        {
             lines.push(line);
         }
         func(&lines)
