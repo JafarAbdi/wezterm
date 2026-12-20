@@ -209,6 +209,14 @@ fn maybe_push_pane_changes(
         })?;
     }
 
+    if !per_pane.sent_initial_palette {
+        per_pane.notifications.extend(
+            pane.copy_user_vars()
+                .into_iter()
+                .map(|(name, value)| Alert::SetUserVar { name, value }),
+        );
+    }
+
     let config = config::configuration();
     if per_pane.config_generation != config.generation() {
         per_pane.config_generation = config.generation();
